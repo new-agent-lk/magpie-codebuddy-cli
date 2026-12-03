@@ -6,9 +6,11 @@
 
 模型推理由真正的 `codebuddy --acp` 进程完成。插件负责账号注入、协议转换和会话管理；登录与积分查询使用 CodeBuddy 账号接口。无需另行配置模型服务商的 API key。
 
+同时支持国内站（CodeBuddy，`www.codebuddy.cn`）和国际站（WorkBuddy，`www.workbuddy.ai`）的账号；每个账号记住自己所在的站点，国内账号与国际账号可以并存。
+
 - 展示名：**Codebuddy CLI**
 - Provider ID：`codebuddy-cli`
-- 当前发布：**v0.1.7**
+- 当前发布：**v0.1.8**
 - 安装源：本 GitHub 仓库，**不是 npm 安装地址**
 
 这是独立社区项目，与腾讯、CodeBuddy、WorkBuddy 官方无隶属关系。来源、授权和 logo 说明见 [NOTICE.md](NOTICE.md)。
@@ -53,13 +55,13 @@ Magpie 管理自己的插件运行时，不需要单独安装 Bun。CLI 必须�
 推荐安装已发布的固定版本：
 
 ```sh
-magpie plugin add github:liubaicai/magpie-codebuddy-cli#v0.1.7
+magpie plugin add github:liubaicai/magpie-codebuddy-cli#v0.1.8
 ```
 
 也可以在 Magpie 的插件添加入口中粘贴：
 
 ```text
-github:liubaicai/magpie-codebuddy-cli#v0.1.7
+github:liubaicai/magpie-codebuddy-cli#v0.1.8
 ```
 
 安装后显示为 **Codebuddy CLI**，带有随包内置的 logo，不需要联网下载图标。
@@ -67,11 +69,13 @@ github:liubaicai/magpie-codebuddy-cli#v0.1.7
 ### 3. 添加 CodeBuddy 账号
 
 1. 打开 Magpie 的 Providers 页面，找到 **Codebuddy CLI**。
-2. 选择 **Sign in with CodeBuddy**，在打开的官方页面完成授权。
+2. 选择账号所在的站点，在打开的官方页面完成授权：
+   - **Sign in with CodeBuddy (China)**：国内站，登录页为 `www.codebuddy.cn`。
+   - **Sign in with WorkBuddy (International)**：国际站，登录页为 `www.workbuddy.ai`。
 3. 等待 Magpie 显示账号和模型列表。
-4. 需要第二个账号时，再次发起登录；每次成功授权保存为独立账号。
+4. 需要第二个账号（包括同一站点的另一个账号，或另一个站点的账号）时，再次发起登录；每次成功授权保存为独立账号，并记住它所在的站点。
 
-不需要先在终端执行 `/login`。无法完成浏览器流程时，可以选择 **Paste an access token**，填入自己有权使用的 CodeBuddy access token。
+不需要先在终端执行 `/login`。无法完成浏览器流程时，可以选择 **Paste an access token**，填入自己有权使用的 access token。粘贴的 token 本身不说明站点，因此它按 `CODEBUDDY_REGION` 指定的站点处理；未设置时是国内站。
 
 ### 4. 在客户端选择模型
 
@@ -102,7 +106,7 @@ magpie plugin add github:liubaicai/magpie-codebuddy-cli
 ### 版本与下载
 
 - [所有发布版本](https://github.com/liubaicai/magpie-codebuddy-cli/releases)
-- [v0.1.7](https://github.com/liubaicai/magpie-codebuddy-cli/releases/tag/v0.1.7)
+- [v0.1.8](https://github.com/liubaicai/magpie-codebuddy-cli/releases/tag/v0.1.8)
 - [更新记录](CHANGELOG.md)
 
 每个本次发布的附件包含 npm 格式 `.tgz` 安装包和 SHA-256 校验文件。直接在 Magpie 安装时使用上面的 `github:` 地址即可，无需自行解压。
@@ -154,9 +158,9 @@ magpie quota codebuddy-cli
 magpie quota codebuddy-cli --json
 ```
 
-余额查询使用该账号自己的授权，读取 CodeBuddy 中国区积分资源接口，不启动 CLI，也不发起模型推理。有效套餐与赠送资源按接口的精确字段汇总，未生效和已过期的资源不计入余额。
+余额查询使用该账号自己的授权，读取该账号所在站点（国内站或国际站）的积分资源接口，不启动 CLI，也不发起模型推理。有效套餐与赠送资源按接口的精确字段汇总，未生效和已过期的资源不计入余额。
 
-查询失败、分页不完整或授权失效会显示错误，不会伪装成零余额，也不会换用其他账号。当前浏览器登录和积分实现面向 CodeBuddy 中国区，不承诺 WorkBuddy AI 等其他站点的账号接口兼容。
+查询失败、分页不完整或授权失效会显示错误，不会伪装成零余额，也不会换用其他账号。
 
 ## 模型、思考与推理强度
 
@@ -263,6 +267,7 @@ Magpie 的 Provider Concurrency 和本插件的进程上限是两处设置，可
 
 | 项目 | 支持情况 |
 |---|---|
+| 国内站与国际站账号 | 支持。国内站登录页 `www.codebuddy.cn`，国际站登录页 `www.workbuddy.ai`；每个账号记住自己的站点，请求时把 CLI 指向该站点 |
 | 文字请求、流式与非流式回复 | 支持 |
 | system/developer 文字指令 | 按消息顺序合并为客户端指令；非文字指令明确报错 |
 | 图片 | 当前轮支持内联 base64 PNG、JPEG、GIF、WebP，还需模型声明图片能力 |
@@ -297,6 +302,7 @@ Magpie 的 Provider Concurrency 和本插件的进程上限是两处设置，可
 | `CODEBUDDY_BRIDGE_SKIP_PERMISSIONS` | 关闭 | 设 `1` 添加 `--dangerously-skip-permissions`，仅用于明确可信的环境 |
 | `CODEBUDDY_AUTH_TOKEN` | 未设置 | 无账号回调时的默认 token |
 | `CODEBUDDY_AUTH_TOKEN_FILE` | 未设置 | 同上，读取裸 token 或含 `accessToken` / `auth.accessToken` 的 JSON |
+| `CODEBUDDY_REGION` | 未设置 | 账号所在站点：`cn`（国内站）或 `intl`（国际站 `www.workbuddy.ai`）。未设置时按账号登录时记录的站点；粘贴 token 的账号因无记录，默认为国内站。设置后对所有账号生效，优先于账号自身的记录 |
 | `CODEBUDDY_CLI_DISABLE_AUTO_UPDATE` | 未设置时注入 `true` | 使用 CLI 自身的自动更新控制变量；显式配置优先 |
 
 `CODEBUDDY_PATH` 优先于 `CODEBUDDY_BIN`。示例：

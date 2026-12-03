@@ -26,7 +26,17 @@ import {
   codebuddyLaunchArgs,
   findCodebuddy,
 } from "./platform.mjs"
-import { CodeBuddySignIn, POLL_INTERVAL_S, SignInError, tokenIdentity, validToken } from "./accounts.mjs"
+import {
+  CodeBuddySignIn,
+  POLL_INTERVAL_S,
+  REGIONS,
+  REGIONS_LIST,
+  SignInError,
+  regionOfAccount,
+  regionOf,
+  tokenIdentity,
+  validToken,
+} from "./accounts.mjs"
 import { SessionPool } from "./session-pool.mjs"
 import { creditUsage } from "./credits.mjs"
 import {
@@ -110,7 +120,7 @@ async function launchOf() {
 
 // The child's environment: the host's, minus the variables that would make the
 // CLI treat this bridge as a job of some other session, plus the account token
-// when the plugin is configured with one.
+// when the plugin is configured with one, and the region that token is from.
 //
 // The token is read at call time, not once at load, so a long-lived Magpie (its
 // plugin host outlives any single request) picks up a renewed token without a
@@ -145,7 +155,7 @@ function readToken() {
   return undefined
 }
 
-function childEnv(authToken = readToken()) {
+function childEnv(authToken = readToken(), region) {
   const env = { ...process.env }
   for (const key of Object.keys(env)) {
     if (key.toUpperCase() === "CODEBUDDY_JOB_ID") delete env[key]
@@ -154,6 +164,11 @@ function childEnv(authToken = readToken()) {
   // CLI's calls unless the plugin was explicitly given one.
   delete env.CODEBUDDY_AUTH_TOKEN
   if (authToken) env.CODEBUDDY_AUTH_TOKEN = authToken
+  // The CLI picks its endpoint from this: "internal" is the Chinese site,
+  // "external" the international one. Without it the CLI guesses from the
+  // token's issuer, which does not name the international site, so an
+ // international account would be sent to the wrong gateway.
+  env.CODEBUDDY_INTERNET_ENVIRONMENT = REGIONS[regionOf(region)].environment
   // Several ACP processes share one installation; the CLI's own updater must not
   // race between them.
   if (env.CODEBUDDY_CLI_DISABLE_AUTO_UPDATE === undefined) env.CODEBUDDY_CLI_DISABLE_AUTO_UPDATE = "true"
@@ -271,7 +286,7 @@ const accountCatalogs = new Map()
 const accountCatalogPending = new Map()
 const ACCOUNT_CATALOG_LIMIT = 32
 
-async function catalogFor(token, pool) {
+async function catalogFor(token, pool, region) {
   const key = accountKeyOf(token)
   const cached = accountCatalogs.get(key)
   if (cached && Date.now() - cached.at < envNumber("CODEBUDDY_BRIDGE_CATALOG_TTL_MS", DEFAULT_MODEL_CATALOG_TTL_MS)) {
@@ -286,7 +301,7 @@ async function catalogFor(token, pool) {
         launch,
         argv: codebuddyLaunchArgs({ sessionPersistence: false }),
         cwd: process.cwd(),
-        env: childEnv(token),
+        env: childEnv(token, region),
         startTimeoutMs: envNumber("CODEBUDDY_BRIDGE_START_TIMEOUT_MS", CATALOG_PROBE_TIMEOUT_MS),
       }), modelsFromSession)
       if (!models.length) return cached?.models ?? fallbackCatalog()
@@ -978,13 +993,15 @@ async function handleCountTokens(body) {
  * turn whose tools just ran (resolve them, keep streaming), and a request whose
  * history no longer matches the live session (start a fresh one).
  */
-async function handleMessages(body, signal, bridge, authToken) {
+async function handleMessages(body, signal, bridge, authToken, region) {
   validateBody(body)
   const canonical = canonicalBody(body)
 
   // The model list of the account this request runs under, so a route that
   // picked an account resolves the model against that account's own catalog.
-  const models = authToken ? await catalogFor(authToken, bridge.pool) : await currentCatalog({ pool: bridge.pool })
+  const models = authToken
+    ? await catalogFor(authToken, bridge.pool, region)
+    : await currentCatalog({ pool: bridge.pool })
   const requested = String(body.model ?? "")
   const model = resolveModel(models, requested)
   const modelId = model?.id ?? (requested.includes("/") ? requested.split("/").pop() : requested)
@@ -1086,7 +1103,7 @@ async function handleMessages(body, signal, bridge, authToken) {
           skipPermissions,
         }),
         cwd,
-        env: childEnv(authToken),
+        env: childEnv(authToken, region),
         mcpServers: toolBridge.port ? [toolBridge.serverEntry] : [],
         startTimeoutMs: envNumber("CODEBUDDY_BRIDGE_START_TIMEOUT_MS", START_TIMEOUT_MS),
       })
@@ -1285,24 +1302,32 @@ async function collectJson(stream) {
 
 export const CodeBuddyCliPlugin = async () => {
   const bridge = new Bridge()
-  const signIn = new CodeBuddySignIn()
+  // One sign-in flow keeper per region: a flow started on the Chinese site is
+  // polled there, never on the international one.
+  const signIns = {}
+  const signInOf = (region) => {
+    const key = regionOf(region)
+    signIns[key] ??= new CodeBuddySignIn({ region: key })
+    return signIns[key]
+  }
 
   // The token each account's requests run under. Magpie scopes every call to one
   // account and hands the loader that account's credential; `getAuth()` reads it
   // again per call, so an account switched or renewed mid-conversation is picked
-  // up without a restart.
+  // up without a restart. The region comes along: it decides which site the
+  // account's CLI process talks to.
   const tokenOf = async (getAuth) => {
     if (typeof getAuth === "function") {
       try {
         const auth = await getAuth()
         const stored = validToken(auth?.access ?? auth?.key)
-        if (stored) return stored
+        if (stored) return { token: stored, region: regionOfAccount(auth) }
       } catch {
         // A scoped account must never turn into the machine's default identity.
       }
       throw Object.assign(new Error("cannot read this CodeBuddy account's authorization; sign in to this account again"), { statusCode: 401 })
     }
-    return readToken()
+    return { token: readToken(), region: regionOfAccount(null) }
   }
 
   return {
@@ -1314,15 +1339,18 @@ export const CodeBuddyCliPlugin = async () => {
     auth: {
       provider: PROVIDER_ID,
       icon: BRAND.icon,
-      // Several accounts, one per CodeBuddy sign-in: Magpie keeps each under its
-      // own key and routes across them (smart, order, rotate, …). Not `single`.
+      // Several accounts, one per sign-in: Magpie keeps each under its own key
+      // and routes across them (smart, order, rotate, …). Not `single`. There is
+      // one method per region, so the Chinese site and the international site
+      // each open their own login page.
       methods: [
-        {
+        ...REGIONS_LIST.map((region) => ({
           type: "oauth",
-          label: "Sign in with CodeBuddy",
+          label: `Sign in with ${REGIONS[region].label} (${region === "cn" ? "China" : "International"})`,
           // The browser sign-in CodeBuddy's own CLI and desktop app use. Each
-          // completed sign-in becomes another account.
+          // completed sign-in becomes another account, bound to this region.
           authorize: async () => {
+            const signIn = signInOf(region)
             const started = await signIn.start().catch((error) => {
               throw error instanceof SignInError ? error : new SignInError(String(error?.message ?? error))
             })
@@ -1341,7 +1369,8 @@ export const CodeBuddyCliPlugin = async () => {
                     const { token, identity } = got
                     // Magpie stores this as the account's credential. The token
                     // is the account; the id and name are how Magpie tells two
-                    // accounts apart and labels them.
+                    // accounts apart and labels them. The region is kept so every
+                    // later request sends the CLI to the site this account is on.
                     return {
                       type: "success",
                       access: token,
@@ -1349,7 +1378,7 @@ export const CodeBuddyCliPlugin = async () => {
                       expires: identity.expires,
                       ...(identity.uid ? { uid: identity.uid } : {}),
                       ...(identity.name ? { accountId: identity.name } : {}),
-                      ...(identity.email ? { metadata: { email: identity.email } } : {}),
+                      metadata: { region, ...(identity.email ? { email: identity.email } : {}) },
                     }
                   }
                   if (Date.now() >= deadline) {
@@ -1361,10 +1390,11 @@ export const CodeBuddyCliPlugin = async () => {
               },
             }
           },
-        },
+        })),
         {
           // A token copied from a CodeBuddy session, for an account the browser
           // flow cannot reach (an enterprise deployment, a headless machine).
+          // Its region is CODEBUDDY_REGION, since a pasted token names none.
           type: "api",
           label: "Paste an access token",
           placeholder: "eyJhbGciOi…",
@@ -1372,10 +1402,14 @@ export const CodeBuddyCliPlugin = async () => {
             const token = validToken(inputs?.key ?? inputs?.token ?? inputs?.accessToken)
             if (!token) return { type: "failed", error: "that is not a CodeBuddy access token" }
             const identity = tokenIdentity(token)
+            const region = regionOf(process.env.CODEBUDDY_REGION)
             return {
               type: "success",
               key: token,
-              ...(identity.uid || identity.name ? { metadata: { uid: identity.uid, name: identity.name, email: identity.email } } : {}),
+              metadata: {
+                region,
+                ...(identity.uid || identity.name ? { uid: identity.uid, name: identity.name, email: identity.email } : {}),
+              },
             }
           },
         },
@@ -1384,10 +1418,10 @@ export const CodeBuddyCliPlugin = async () => {
       // back to the machine's login when a configured account lacks credentials.
       async usage(getAuth) {
         try {
-          if (typeof getAuth !== "function") return creditUsage(readToken())
+          if (typeof getAuth !== "function") return creditUsage(readToken(), { region: regionOfAccount(null) })
           const auth = await getAuth()
           const token = validToken(auth?.access ?? auth?.key)
-          return creditUsage(token, { uid: auth?.uid ?? auth?.metadata?.uid })
+          return creditUsage(token, { uid: auth?.uid ?? auth?.metadata?.uid, region: regionOfAccount(auth) })
         } catch {
           return { error: "无法读取此 CodeBuddy 账号的授权，请重新授权。", signIn: "kept" }
         }
@@ -1423,8 +1457,8 @@ export const CodeBuddyCliPlugin = async () => {
           // This request's account, read per call: the same loader serves every
           // account, and Magpie routes between them.
           try {
-            const token = await tokenOf(getAuth)
-            const response = await handleMessages(body, init.signal, bridge, token)
+            const { token, region } = await tokenOf(getAuth)
+            const response = await handleMessages(body, init.signal, bridge, token, region)
             if (body.stream === false && response.ok) {
               return new Response(JSON.stringify(await collectJson(response.body)), {
                 status: 200,
@@ -1456,7 +1490,9 @@ export const CodeBuddyCliPlugin = async () => {
       models: async (_provider, context = {}) => {
         const token = validToken(context?.auth?.access ?? context?.auth?.key)
         if (context.auth != null && !token) throw new Error("this CodeBuddy account has no valid authorization")
-        const models = token ? await catalogFor(token, bridge.pool) : await currentCatalog({ pool: bridge.pool })
+        const models = token
+          ? await catalogFor(token, bridge.pool, regionOfAccount(context.auth))
+          : await currentCatalog({ pool: bridge.pool })
         const out = {}
         for (const model of models) {
           out[model.id] = {
@@ -1496,7 +1532,7 @@ export const CodeBuddyCliPlugin = async () => {
       ...(catalogError ? { error: catalogError } : {}),
     }),
     dispose: async () => {
-      signIn.cancel()
+      for (const signIn of Object.values(signIns)) signIn.cancel()
       await bridge.close()
     },
   }

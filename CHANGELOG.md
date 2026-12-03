@@ -1,5 +1,15 @@
 # 更新记录
 
+## v0.1.8
+
+新增 **WorkBuddy 国际站**（`www.workbuddy.ai`）账号支持，不再限于国内 CodeBuddy。
+
+- 登录方式从一个变为两个：**Sign in with CodeBuddy (China)** 走国内站 `www.codebuddy.cn`，**Sign in with WorkBuddy (International)** 走国际站 `www.workbuddy.ai`。每个账号登录时记住自己的站点。
+- 每个请求启动的 CLI 进程按账号站点注入 `CODEBUDDY_INTERNET_ENVIRONMENT`（国内 `internal`、国际 `external`），让模型请求和鉴权层指向正确的站点。此前插件只认国内站，国际站账号会被送往错误的网关。
+- 模型目录探测与积分查询跟随账号站点，不再固定读取国内站接口。
+- 新增环境变量 `CODEBUDDY_REGION`（`cn` / `intl`）：对所有账号强制指定站点，优先于账号自身的记录；**Paste an access token** 的账号因 token 本身不带站点信息，默认按国内站处理，需要国际站时设置 `intl`。
+- 已有国内站账号行为不变，无需重新授权。
+
 ## v0.1.7
 
 首次通过本仓库公开发布，支持在 Magpie 中按 GitHub 地址或固定标签安装。

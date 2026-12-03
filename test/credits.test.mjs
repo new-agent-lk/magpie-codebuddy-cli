@@ -100,3 +100,39 @@ test('concurrent account refreshes use only their own scoped credentials', async
   assert.ok(missing.error && failed.error)
   assert.equal(seen.length, 2, 'a broken scoped account must never fall back to machine credentials')
 })
+
+test('the credit meter follows the region of its account', async t => {
+  const urls = []
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(() => hooks.dispose())
+  const fetch = async (url) => { urls.push(url); return response([grant(10, 1)]) }
+  const original = globalThis.fetch
+  globalThis.fetch = fetch
+  t.after(() => { globalThis.fetch = original })
+  await hooks.auth.usage(async () => ({ type: 'oauth', access: token('A'), metadata: { region: 'intl' } }))
+  await hooks.auth.usage(async () => ({ type: 'oauth', access: token('B'), metadata: { region: 'cn' } }))
+  // An account that records no region is a Chinese-site account: that is the default.
+  await hooks.auth.usage(async () => ({ type: 'oauth', access: token('C') }))
+  assert.equal(urls[0], 'https://www.workbuddy.ai/v2/billing/meter/get-user-resource')
+  assert.equal(urls[1], 'https://www.codebuddy.cn/v2/billing/meter/get-user-resource')
+  assert.equal(urls[2], 'https://www.codebuddy.cn/v2/billing/meter/get-user-resource')
+})
+
+test('CODEBUDDY_REGION overrides the region every account is read from', async t => {
+  const old = process.env.CODEBUDDY_REGION
+  // "cn" must override too, not only "intl": an explicitly set variable wins.
+  process.env.CODEBUDDY_REGION = 'cn'
+  t.after(() => { if (old === undefined) delete process.env.CODEBUDDY_REGION; else process.env.CODEBUDDY_REGION = old })
+  const urls = []
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(() => hooks.dispose())
+  const original = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    urls.push(url)
+    return response([grant(10, 1)])
+  }
+  t.after(() => { globalThis.fetch = original })
+  const usage = await hooks.auth.usage(async () => ({ type: 'oauth', access: token('A'), metadata: { region: 'intl' } }))
+  assert.equal(urls[0], 'https://www.codebuddy.cn/v2/billing/meter/get-user-resource')
+  assert.ok(usage.windows)
+})

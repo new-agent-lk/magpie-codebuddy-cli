@@ -13,13 +13,47 @@
 //
 // The sign-in is CodeBuddy's own browser flow, the one its CLI and desktop app
 // use: ask for a state, open the page, poll for the token.
+//
+// The same product is served from two regions, and an account belongs to one
+// of them: the Chinese site (codebuddy.cn / workbuddy.cn, the default) and the
+// international site (workbuddy.ai). The API shape is identical on both; only
+// the origin differs. The CLI is told which one a request's account is from
+// through CODEBUDDY_INTERNET_ENVIRONMENT (see index.mjs), because the token's
+// own `iss` does not always name a host the CLI recognizes.
 
-const CN_ORIGIN = "https://www.codebuddy.cn"
+const REGIONS = Object.freeze({
+  cn: Object.freeze({ origin: "https://www.codebuddy.cn", environment: "internal", label: "CodeBuddy" }),
+  intl: Object.freeze({ origin: "https://www.workbuddy.ai", environment: "external", label: "WorkBuddy" }),
+})
+const DEFAULT_REGION = "cn"
 const PLUGIN_PATH = "/v2/plugin"
 const FLOW_TTL_MS = 10 * 60 * 1000
 const POLL_INTERVAL_S = 2
 const REQUEST_TIMEOUT_MS = 15_000
 const MAX_BODY = 64 * 1024
+
+/** The region an account belongs to, by name; unknown names fall back to the default. */
+export function regionOf(name) {
+  const key = typeof name === "string" ? name.trim().toLowerCase() : ""
+  return REGIONS[key] ? key : DEFAULT_REGION
+}
+
+/** Every region, in a stable order, for the sign-in methods Magpie shows. */
+export const REGIONS_LIST = Object.freeze(Object.keys(REGIONS))
+
+/**
+ * The region an account belongs to. An account records where it signed in
+ * (`metadata.region`); CODEBUDDY_REGION overrides that for every account, which
+ * is how a pasted token, which names no region of its own, is pointed at the
+ * international site.
+ */
+export function regionOfAccount(auth, env = process.env) {
+  // An explicitly set variable is honoured whatever it says, cn included;
+  // unset means "go by what the account records".
+  const pinned = typeof env.CODEBUDDY_REGION === "string" && env.CODEBUDDY_REGION.trim() ? regionOf(env.CODEBUDDY_REGION) : null
+  const recorded = typeof auth === "string" ? auth : auth?.metadata?.region ?? auth?.region
+  return pinned ?? regionOf(recorded)
+}
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const text = (value) => (typeof value === "string" ? value : "")
@@ -108,10 +142,13 @@ export class CodeBuddySignIn {
   #fetch
   #now
   #flows = new Map()
+  #region
 
-  constructor({ fetch: fetcher = globalThis.fetch, now = Date.now } = {}) {
+  constructor({ fetch: fetcher = globalThis.fetch, now = Date.now, region = DEFAULT_REGION } = {}) {
     this.#fetch = fetcher
     this.#now = now
+    this.#region = regionOf(region)
+    this.origin = REGIONS[this.#region].origin
   }
 
   get pending() {
@@ -128,7 +165,7 @@ export class CodeBuddySignIn {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     timer.unref?.()
-    const url = CN_ORIGIN + PLUGIN_PATH + path
+    const url = this.origin + PLUGIN_PATH + path
     return (async () => {
       try {
         const response = await this.#fetch(url, {
@@ -168,12 +205,12 @@ export class CodeBuddySignIn {
     if (!ok(payload) || !state) throw new SignInError("CodeBuddy did not start a sign-in")
     // Only its own sign-in page is opened: a URL from the answer is used only
     // when it is that page.
-    let url = `${CN_ORIGIN}/login?state=${encodeURIComponent(state)}`
+    let url = `${this.origin}/login?state=${encodeURIComponent(state)}`
     const offered = text(data?.authUrl) || text(data?.auth_url) || text(data?.url)
     if (offered) {
       try {
         const parsed = new URL(offered)
-        if (parsed.origin === CN_ORIGIN && parsed.protocol === "https:") url = parsed.href
+        if (parsed.origin === this.origin && parsed.protocol === "https:") url = parsed.href
       } catch {
         // Keep CodeBuddy's own page.
       }
@@ -235,4 +272,4 @@ export class CodeBuddySignIn {
   }
 }
 
-export { SignInError, CN_ORIGIN, FLOW_TTL_MS, POLL_INTERVAL_S }
+export { SignInError, REGIONS, DEFAULT_REGION, FLOW_TTL_MS, POLL_INTERVAL_S }

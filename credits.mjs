@@ -1,8 +1,9 @@
-// Read-only CodeBuddy CN credit meter, using the credential Magpie scoped to
-// this account. No CLI process, generation, sign-in refresh or global login read.
-import { tokenIdentity, validToken } from './accounts.mjs'
+// Read-only CodeBuddy credit meter, using the credential Magpie scoped to this
+// account. No CLI process, generation, sign-in refresh or global login read.
+// The meter lives on the account's own region, cn or international.
+import { tokenIdentity, validToken, regionOf, REGIONS } from './accounts.mjs'
 
-const ENDPOINT = 'https://www.codebuddy.cn/v2/billing/meter/get-user-resource'
+const METER_PATH = '/v2/billing/meter/get-user-resource'
 const PAGE_SIZE = 100
 const MAX_PAGES = 5
 const MAX_BYTES = 1024 * 1024
@@ -47,7 +48,7 @@ async function json(response) {
   }
 }
 
-export async function creditUsage(token, { uid, fetch: fetcher = globalThis.fetch, now = Date.now() } = {}) {
+export async function creditUsage(token, { uid, region, fetch: fetcher = globalThis.fetch, now = Date.now() } = {}) {
   const identity = tokenIdentity(token)
   const base = { ...(identity.name ? { user: identity.name } : {}), signIn: 'kept' }
   const fail = error => ({ ...base, error })
@@ -57,6 +58,9 @@ export async function creditUsage(token, { uid, fetch: fetcher = globalThis.fetc
   if (typeof userId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(userId)) {
     return fail('此授权缺少账号标识，请重新授权后查询积分。')
   }
+  // The caller (index.mjs) resolves the account's region, pin included; a direct
+  // call without one is a Chinese-site account.
+  const endpoint = REGIONS[regionOf(region)].origin + METER_PATH
   const signal = AbortSignal.timeout(15000)
   const from = chinaTime(new Date(now))
   const to = chinaTime(new Date(now + 100 * 366 * 86400000))
@@ -65,7 +69,7 @@ export async function creditUsage(token, { uid, fetch: fetcher = globalThis.fetc
   let runsOutAt = 0
   try {
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const response = await fetcher(ENDPOINT, {
+      const response = await fetcher(endpoint, {
         method: 'POST', redirect: 'error', signal,
         headers: { Authorization: `Bearer ${access}`, 'X-User-Id': userId,
           'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': USER_AGENT },
@@ -73,7 +77,7 @@ export async function creditUsage(token, { uid, fetch: fetcher = globalThis.fetc
           PackageEndTimeRangeBegin: from, PackageEndTimeRangeEnd: to }),
       })
       if (response.status === 401 || response.status === 403) return fail('CodeBuddy 拒绝了此账号的积分查询，请重新授权。')
-      if (!response.ok || response.redirected || (response.url && response.url !== ENDPOINT)) {
+      if (!response.ok || response.redirected || (response.url && response.url !== endpoint)) {
         return fail(`CodeBuddy 积分查询失败（HTTP ${response.status}）。`)
       }
       const payload = await json(response)

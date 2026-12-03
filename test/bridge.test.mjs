@@ -826,3 +826,64 @@ test("parallel account catalog refreshes share the configured process cap", asyn
     hooks.provider.models(undefined, { auth: { access } })))
   assert.equal(readRecord(record).filter((row) => row.type === "session-opened").length, 1)
 })
+
+test("an international account sends the CLI to the international site", async (t) => {
+  // The launcher records the environment each process starts with, so the
+  // test can check which site the CLI was pointed at.
+  const dir = mkdtempSync(join(tmpdir(), "cbc-region-"))
+  const record = join(dir, "env.txt")
+  const launcher = join(dir, "codebuddy")
+  writeFileSync(
+    launcher,
+    `#!/usr/bin/env node\n` +
+      `const fs = await import("node:fs")\n` +
+      `fs.appendFileSync(${JSON.stringify(record)}, (process.env.CODEBUDDY_INTERNET_ENVIRONMENT ?? "unset") + "\\n")\n` +
+      `process.env.FAKE_ACP_SCENARIO_FILE = ${JSON.stringify(join(dir, "scenario.json"))}\n` +
+      `await import(${JSON.stringify(new URL("./fake-acp.mjs", import.meta.url).href)})\n`,
+  )
+  writeFileSync(join(dir, "scenario.json"), JSON.stringify({ prompts: [{ text: ["ok"] }] }))
+  const keys = ["CODEBUDDY_PATH", "CODEBUDDY_REGION", "CODEBUDDY_BRIDGE_MAX_PROCS", "CODEBUDDY_BRIDGE_QUEUE_MS"]
+  const old = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+  // One process at a time, so each account's launch is observed in order.
+  Object.assign(process.env, { CODEBUDDY_PATH: launcher, CODEBUDDY_BRIDGE_MAX_PROCS: "1", CODEBUDDY_BRIDGE_QUEUE_MS: "3000" })
+  delete process.env.CODEBUDDY_REGION
+  const { CodeBuddyCliPlugin } = await import(`../index.mjs?region=${Date.now()}`)
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(async () => {
+    await hooks.dispose()
+    for (const key of keys) { if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key] }
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const body = { model: "codebuddy-cli/hy3", stream: true, messages: [{ role: "user", content: "hi" }] }
+  const ask = async (auth) => {
+    const read = () => {
+      try {
+        return readFileSync(record, "utf8").trim().split("\n").filter(Boolean)
+      } catch {
+        return []
+      }
+    }
+    const before = read().length
+    const loader = await hooks.auth.loader(async () => auth)
+    const res = await loader.fetch("codebuddy-cli://local/v1/messages", {
+      method: "POST", body: JSON.stringify(body),
+    })
+    assert.equal(res.status, 200)
+    await res.text()
+    // Every process this account started (a catalog probe and the turn itself).
+    return read().slice(before)
+  }
+  const intl = await ask({ type: "oauth", access: "intl-token", metadata: { region: "intl" } })
+  assert.ok(intl.length >= 1)
+  assert.ok(intl.every((value) => value === "external"), `international account launched ${JSON.stringify(intl)}`)
+  const cn = await ask({ type: "oauth", access: "cn-token", metadata: { region: "cn" } })
+  assert.ok(cn.length >= 1)
+  assert.ok(cn.every((value) => value === "internal"), `Chinese account launched ${JSON.stringify(cn)}`)
+  // An account that records no region is a Chinese-site account.
+  const bare = await ask({ type: "oauth", access: "bare-token" })
+  assert.ok(bare.every((value) => value === "internal"), `account with no region launched ${JSON.stringify(bare)}`)
+  // A region pinned in the environment overrides every account's own.
+  process.env.CODEBUDDY_REGION = "intl"
+  const pinned = await ask({ type: "oauth", access: "cn-token-2", metadata: { region: "cn" } })
+  assert.ok(pinned.length >= 1 && pinned.every((value) => value === "external"), `pinned region launched ${JSON.stringify(pinned)}`)
+})

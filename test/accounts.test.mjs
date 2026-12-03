@@ -4,7 +4,15 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { CodeBuddySignIn, SignInError, tokenIdentity, validToken } from "../accounts.mjs"
+import {
+  CodeBuddySignIn,
+  REGIONS_LIST,
+  SignInError,
+  regionOf,
+  regionOfAccount,
+  tokenIdentity,
+  validToken,
+} from "../accounts.mjs"
 import { accountOf } from "../index.mjs"
 
 // A JWT-shaped token carrying the claims CodeBuddy issues.
@@ -207,4 +215,90 @@ test("a page that is not CodeBuddy's own is never opened", async () => {
   const signIn = new CodeBuddySignIn({ fetch })
   const started = await signIn.start()
   assert.match(started.url, /^https:\/\/www\.codebuddy\.cn\//)
+})
+
+// ---- regions ---------------------------------------------------------------
+
+test("the international site is asked, and only its own page is opened", async () => {
+  const calls = []
+  const fetch = async (url, init = {}) => {
+    calls.push(String(url))
+    const json = (body) => new Response(JSON.stringify(body), { status: 200 })
+    if (String(url).includes("/auth/state")) {
+      return json({ code: 0, data: { state: "s-intl", authUrl: "https://www.workbuddy.ai/login?platform=workbuddy&state=s-intl" } })
+    }
+    return json({ code: 0, data: {} })
+  }
+  const signIn = new CodeBuddySignIn({ fetch, region: "intl" })
+  const started = await signIn.start()
+  assert.equal(started.url, "https://www.workbuddy.ai/login?platform=workbuddy&state=s-intl")
+  assert.ok(calls[0].startsWith("https://www.workbuddy.ai/v2/plugin/auth/state"))
+  await signIn.poll(started.state)
+  assert.ok(calls[1].startsWith("https://www.workbuddy.ai/v2/plugin/auth/token"))
+})
+
+test("the Chinese site refuses a login page that belongs to the international one", async () => {
+  const fetch = async (url) => {
+    if (String(url).includes("/auth/state")) {
+      return new Response(JSON.stringify({ code: 0, data: { state: "s1", authUrl: "https://www.workbuddy.ai/login?state=s1" } }))
+    }
+    return new Response("{}", { status: 404 })
+  }
+  const signIn = new CodeBuddySignIn({ fetch })
+  const started = await signIn.start()
+  // Not its own origin, so the page it falls back to is the Chinese one.
+  assert.match(started.url, /^https:\/\/www\.codebuddy\.cn\/login\?state=s1$/)
+})
+
+test("a region is one of two known names, and anything else is the default", async () => {
+  assert.deepEqual([...REGIONS_LIST], ["cn", "intl"])
+  assert.equal(regionOf("intl"), "intl")
+  assert.equal(regionOf(" INTL "), "intl")
+  assert.equal(regionOf("unknown"), "cn")
+  assert.equal(regionOf(undefined), "cn")
+  assert.equal(regionOfAccount({ metadata: { region: "intl" } }), "intl")
+  assert.equal(regionOfAccount({}), "cn")
+  // A region pinned in the environment wins over what the account records.
+  assert.equal(regionOfAccount({ metadata: { region: "cn" } }, { CODEBUDDY_REGION: "intl" }), "intl")
+  // ... whichever way round, "cn" included.
+  assert.equal(regionOfAccount({ metadata: { region: "intl" } }, { CODEBUDDY_REGION: "cn" }), "cn")
+  // An empty value is no pin at all.
+  assert.equal(regionOfAccount({ metadata: { region: "intl" } }, { CODEBUDDY_REGION: " " }), "intl")
+})
+
+test("a Chinese-site flow and an international one run side by side without mixing", async (t) => {
+  const calls = []
+  // The plugin's sign-ins use the global fetch; stand in for it so nothing
+  // reaches the network, and so every call can be attributed to a site.
+  const original = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    calls.push(u)
+    const json = (body) => new Response(JSON.stringify(body), { status: 200 })
+    if (u.includes("/auth/state")) {
+      const host = new URL(u).host
+      return json({ code: 0, data: { state: `s-${host}`, authUrl: `https://${host}/login?state=s-${host}` } })
+    }
+    return json({ code: 0, data: { accessToken: token({ sub: u.includes("workbuddy.ai") ? "intl-user" : "cn-user" }) } })
+  }
+  t.after(() => { globalThis.fetch = original })
+  const { CodeBuddyCliPlugin } = await import(`../index.mjs?regions=${Date.now()}`)
+  const hooks = await CodeBuddyCliPlugin()
+  t.after(() => hooks.dispose())
+  assert.equal(hooks.auth.methods.filter((m) => m.type === "oauth").length, 2)
+  const intl = hooks.auth.methods.find((m) => m.label.includes("International"))
+  const cn = hooks.auth.methods.find((m) => m.label.includes("China"))
+  const a = await intl.authorize()
+  const b = await cn.authorize()
+  assert.equal(new URL(a.url).host, "www.workbuddy.ai")
+  assert.equal(new URL(b.url).host, "www.codebuddy.cn")
+  const [gotA, gotB] = await Promise.all([a.callback(), b.callback()])
+  assert.equal(gotA.type, "success")
+  assert.equal(gotA.metadata.region, "intl")
+  assert.equal(gotB.metadata.region, "cn")
+  // Each flow's token poll went to the site that started it.
+  const polls = calls.filter((u) => u.includes("/auth/token"))
+  assert.ok(polls.some((u) => u.startsWith("https://www.workbuddy.ai/")))
+  assert.ok(polls.some((u) => u.startsWith("https://www.codebuddy.cn/")))
+  assert.ok(!polls.some((u) => u.includes("workbuddy.ai") && u.includes("s-www.codebuddy.cn")))
 })
